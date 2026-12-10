@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/ciantm/jellyfin-plugin-musian/main/assets/logo.png",
     "versions": [
       {
+        "version": "3.3.9",
+        "changelog": "Your music, without the scrolling. Also on Android, with background playback, lock-screen controls and Android Auto: [Get Musian on Google Play](https://play.google.com/store/apps/details?id=com.musian.app)",
+        "targetAbi": "10.9.0.0",
+        "sourceUrl": "https://github.com/ciantm/jellyfin-plugin-musian/releases/download/v3.3.9/Jellyfin.Plugin.Musian_3.3.9.zip",
+        "checksum": "83370f80049cf7e84857c5bfbf5636a8",
+        "timestamp": "2026-12-10T14:09:38Z"
+      },
+      {
         "version": "3.2.10",
         "changelog": "Your music, without the scrolling. Also on Android, with background playback, lock-screen controls and Android Auto: [Get Musian on Google Play](https://play.google.com/store/apps/details?id=com.musian.app)",
         "targetAbi": "10.9.0.0",
