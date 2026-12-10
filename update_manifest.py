@@ -17,8 +17,8 @@ MANIFEST_FILE      = "manifest.json"
 # editing only the bootstrap block below would not update existing repositories.
 DESCRIPTION = (
     "Your music, without the scrolling. Musian adds a mood music player to your "
-    "Jellyfin server: tap the colour wheel and it plays tracks that match, chosen "
-    "from the genre and mood tags in your files. Free. Android app with background "
+    "Jellyfin server: tap the colour wheel and it plays tracks that match. Free. "
+    "Android app with background "
     "playback and Android Auto: "
     "https://play.google.com/store/apps/details?id=com.musian.app"
 )

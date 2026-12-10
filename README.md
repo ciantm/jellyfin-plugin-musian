@@ -2,7 +2,7 @@
 
 Your music, without the scrolling.
 
-Musian is a Jellyfin plugin that adds a mood music player to your server. Instead of picking albums or building playlists, tap the colour wheel and it plays tracks that match, chosen from the genre and mood tags in your files.
+Musian is a Jellyfin plugin that adds a mood music player to your server. Instead of picking albums or building playlists, tap the colour wheel and it plays tracks that match.
 
 It is a third-party plugin: add the repository URL below, it is not in the official Jellyfin catalogue.
 
@@ -31,7 +31,7 @@ Up is high energy, down is low. Right is positive, left is negative. The corners
 
 - Mood wheel: tap a mood, get a queue
 - Plays through the Jellyfin player you already use, in the browser and in Jellyfin's mobile apps
-- Genre and era filters to narrow a mood
+- Genre filters to narrow a mood
 - No account, no analytics, no ads
 - Nothing is written to your library, files or tags
 
@@ -43,7 +43,7 @@ The plugin is free and fully featured. The separate Android app adds background 
 
 ## Good to know
 
-Mood matching reads the genre and mood tags in your files. A well-tagged library matches better than a sparse one.
+The better your music is tagged, the better the matches.
 
 Made for people who host their own music.
 
