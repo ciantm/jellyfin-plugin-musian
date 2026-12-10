@@ -252,8 +252,11 @@ body { background:#111; color:#fff; font-family:sans-serif; min-height:100vh; ov
   </div>
 
   <div id="jmTrackCount" style="display:none;margin-top:8px;font-size:0.78em;color:#555;text-align:center;"></div>
-  <a href="#" onclick="if(window.Capacitor){try{localStorage.removeItem('jm_auth');}catch(e){}if(window.NativeMedia&&window.NativeMedia.clearCredentials){try{window.NativeMedia.clearCredentials();}catch(e){}}window.location.href='index.html';}else{history.back();}return false;" style="margin-top:32px;color:#555;font-size:0.8em;text-decoration:none;">&#8592; Back</a>
-  <div id="jmVersionLine" style="margin-top:8px;font-size:0.65em;color:#555;text-align:center;">v3.2.10</div>
+  <div style="display:flex;align-items:center;gap:18px;margin-top:32px;">
+    <a href="#" onclick="if(window.Capacitor){try{localStorage.removeItem('jm_auth');}catch(e){}if(window.NativeMedia&&window.NativeMedia.clearCredentials){try{window.NativeMedia.clearCredentials();}catch(e){}}window.location.href='index.html';}else if(window.JM&&JM.type==='kodi'){try{localStorage.removeItem('jm_auth');}catch(e){}window.location.href='index.html';}else{history.back();}return false;" style="color:#555;font-size:0.8em;text-decoration:none;">&#8592; Back</a>
+    <a id="jmLogoutLink" href="#" onclick="return jmLogout();" style="color:#555;font-size:0.8em;text-decoration:none;"><svg viewBox="0 0 24 24" width="0.9em" height="0.9em" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-0.12em;margin-right:3px"><path d="M15 3h4a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1h-4"/><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/></svg>Logout</a>
+  </div>
+  <div id="jmVersionLine" style="margin-top:8px;font-size:0.65em;color:#555;text-align:center;">v3.3.9</div>
 
   <a id="jmAndroidCta" href="https://play.google.com/store/apps/details?id=com.musian.app"
      target="_blank" rel="noopener"
@@ -398,6 +401,15 @@ var JM = {
             this.userId = val.username;
             break;
           }
+          if (val && val.type === 'kodi') {
+            this.type = 'kodi';
+            this.server = '/kodi';
+            this.username = val.username;
+            this.password = val.password;
+            this.token = 'kodi';
+            this.userId = 'kodi';
+            break;
+          }
         } catch(e) {}
       }
       var p = new URLSearchParams(window.location.search);
@@ -409,6 +421,7 @@ var JM = {
     if (this.type === 'plex')
       return { 'Accept': 'application/json', 'X-Plex-Token': this.token };
     if (this.type === 'subsonic') return {};
+    if (this.type === 'kodi') return {};
     return { 'Authorization':
       'MediaBrowser Client="Musian",Device="Browser",DeviceId="jm1",Version="1.0"' +
       (this.token ? ',Token="' + this.token + '"' : '') };
@@ -417,6 +430,10 @@ var JM = {
     return jmSubAuthParams(this.username, this.password);
   },
   streamUrl: function(item) {
+    if (this.type === 'kodi') {
+      if (item && item._kodiFile) return '/kodi/stream?file=' + encodeURIComponent(item._kodiFile);
+      return null;
+    }
     if (this.type === 'plex') {
       if (item._partKey)
         return this.server + item._partKey + '?X-Plex-Token=' + this.token;
@@ -438,6 +455,10 @@ var JM = {
   },
   artUrl: function(item) {
     if (!item) return null;
+    if (this.type === 'kodi') {
+      var th = (typeof item === 'object' && item._kodiThumb) || '';
+      return th ? '/kodi/image?path=' + encodeURIComponent(th) : null;
+    }
     var id = typeof item === 'object' ? item.Id : item;
     if (this.type === 'plex') {
       var p = (typeof item === 'object' && item._artPath) || '';
@@ -499,6 +520,55 @@ function jmAuthedImageUrl(url, cb) {
       }
     });
 }
+function jmLogout() {
+  // Decide before clearing: a saved Musian login means this is the standalone web
+  // app (or Android), which has its own sign-in page. The Jellyfin plugin never
+  // stores jm_auth, and its login is Jellyfin's own.
+  var hadMusianAuth = false;
+  try { hadMusianAuth = !!localStorage.getItem('jm_auth'); } catch(e) {}
+
+  try { localStorage.removeItem('jm_auth'); } catch(e) {}
+  try { localStorage.removeItem('jmLastMood'); localStorage.removeItem('jmLastGenre'); } catch(e) {}
+  if (window.NativeMedia && window.NativeMedia.clearCredentials) {
+    try { window.NativeMedia.clearCredentials(); } catch(e) {}
+  }
+
+  if (hadMusianAuth || window.Capacitor) {
+    window.location.href = 'index.html';
+    return false;
+  }
+
+  // Jellyfin page: drop the stored Jellyfin credentials, then load its web app,
+  // which asks for a user and password again. The plugin page can sit in an
+  // iframe, so navigate the top window; the path is derived from the current one
+  // so a Jellyfin mounted under a sub-path still lands on its own /web/.
+  try {
+    Object.keys(localStorage).forEach(function(k) {
+      var raw = localStorage.getItem(k);
+      if (!raw || raw.charAt(0) !== '{') return;
+      try {
+        var v = JSON.parse(raw);
+        if ((v && v.Servers && v.Servers[0] && v.Servers[0].AccessToken) ||
+            (v && v.AccessToken && v.User) ||
+            (v && v.accessToken && v.userId)) localStorage.removeItem(k);
+      } catch(e) {}
+    });
+  } catch(e) {}
+  // Derive the Jellyfin web root from the current path, then use it only if it
+  // really exists: the standalone web app shares this code but has no /web/.
+  var base = window.location.pathname.replace(/[^/]*$/, '').replace(/Musian\/[^/]*$/, '');
+  var web = (base || '/') + 'web/index.html';
+  var go = function(url) {
+    try { (window.top || window).location.href = url; } catch(e) { window.location.href = url; }
+  };
+  fetch(web, {method: 'GET'}).then(function(r) {
+    go(r.ok ? web : 'index.html');
+  }).catch(function() {
+    go('index.html');
+  });
+  return false;
+}
+
 JM.init();
 if (window.NativeMedia && JM.server) {
   if (typeof NativeMedia.saveCredentialsFull === 'function') {
@@ -538,7 +608,9 @@ function jmFetch(url, opts) {
       if (r.status === 401 && JM.token && !jmAuthFailureHandled) {
         jmAuthFailureHandled = true;
         try { localStorage.removeItem('jm_auth'); } catch(e) {}
-        if (window.Capacitor) window.location.href = 'index.html';
+        if (window.Capacitor || !/\/Musian\//.test(window.location.pathname)) {
+          window.location.href = 'index.html';
+        }
       }
       return r;
     })
@@ -596,6 +668,7 @@ if (JM.token) {
       .then(function(r){return r.json();})
       .then(function(d){ jmGenreCache = ((d.MediaContainer&&d.MediaContainer.Directory)||[]).map(function(g){return g.title;}); })
       .catch(function(){});
+  } else if (JM.type === 'kodi') {
   } else if (JM.type === 'subsonic') {
     jmFetch(JM.server + '/rest/getGenres.view?' +
       jmSubAuthParams(JM.username, JM.password).replace(/^&/, ''))
@@ -612,8 +685,15 @@ if (JM.token) {
   }
 }
 if (!JM.token) {
-  document.getElementById('jmStatus').textContent = 'Not signed in. Please log in first.';
-  document.getElementById('jmStatus').style.color = '#f88';
+  // Standalone web app and Android have a sign-in page of their own, so go
+  // straight back to it. The Jellyfin plugin has no Musian login: its session is
+  // Jellyfin's, and the page is only reachable when Jellyfin is signed in.
+  if (window.Capacitor || !/\/Musian\//.test(window.location.pathname)) {
+    window.location.replace('index.html');
+  } else {
+    document.getElementById('jmStatus').textContent = 'Not signed in. Please log in first.';
+    document.getElementById('jmStatus').style.color = '#f88';
+  }
 } else if (JM.type === 'plex') {
   jmFetch(JM.server + '/library/sections/' + JM.sectionId +
     '/all?type=10&X-Plex-Container-Start=0&X-Plex-Container-Size=0&X-Plex-Container-Start=0&X-Plex-Token=' + JM.token,
@@ -625,6 +705,8 @@ if (!JM.token) {
     }).catch(function(){});
 } else if (JM.type === 'subsonic') {
   document.getElementById('jmStatus').textContent = 'Connected to Navidrome';
+} else if (JM.type === 'kodi') {
+  document.getElementById('jmStatus').textContent = 'Connecting to Kodi…';
 } else {
   jmFetch(JM.server + '/Users/' + JM.userId + '/Items?' +
     new URLSearchParams({IncludeItemTypes:'Audio', Recursive:'true', Limit:'1'}),
@@ -724,6 +806,9 @@ var MOODS = [
   { name:'Nostalgic',    desc:'Bittersweet, longing, sentimental',       x:0.42, y:0.18, col:'#8090c8',
     tags:['nostalgic','bittersweet','longing','yearning','sentimental','reminiscent','poignant','aching','autumnal','homesick','old-fashioned','retro','vintage'],
     genres:['Folk','Country','Soul','Indie Rock','Singer-Songwriter'] },
+  { name:'Christmas',    desc:'Warm, festive, cosy holiday glow',        x:0.86, y:0.55, col:'#2f9e5e',
+    tags:['christmassy','christmas','christmas music','xmas','yuletide','noel'],
+    genres:['Christmas','Holiday'] },
 ];
 
 var TAG_COORDS = {
@@ -788,7 +873,9 @@ var TAG_COORDS = {
   'nurturing':[0.79,0.43],'intimate':[0.81,0.44],
   'nostalgic':[0.42,0.20],'bittersweet':[0.40,0.18],'longing':[0.38,0.22],
   'yearning':[0.39,0.16],'sentimental':[0.45,0.19],'reminiscent':[0.44,0.17],
-  'poignant':[0.41,0.21],'aching':[0.37,0.19]
+  'poignant':[0.41,0.21],'aching':[0.37,0.19],
+  'christmassy':[0.860,0.550],'christmas':[0.852,0.536],'christmas music':[0.868,0.566],
+  'xmas':[0.870,0.542],'yuletide':[0.848,0.566],'noel':[0.880,0.585]
 };
 
 function squareToDisc(x, y) {
@@ -842,6 +929,8 @@ var jmGenreZoneLo  = null;
 var jmGenreZoneHi  = null;
 var jmGenrePinned  = false;
 var jmMoodTags   = null;
+var jmMoodWord   = null;
+var jmMoodSel    = null;
 var jmMoodLabels = [];
 
 (function() {
@@ -1384,6 +1473,10 @@ function jmPlayTrack(idx, gen) {
 
 function jmShowMoodTransition(item) {
   clearMoodLabels();
+  // The dot follows playback, not selection: it moves when a track starts,
+  // to that track's mood, falling back to the mood that built the queue.
+  var dotMood = deriveTrackMood(item) || jmMoodSel;
+  if (dotMood) placeDotForMood(dotMood);
   jmShowPrompt(true);
   showAnchorDotAtIndex(jmGenreZoneIdx);
   placeGenreDot((item && item.Genres) || []);
@@ -1677,18 +1770,7 @@ function selectMoodPoint(valence, arousal, dotX, dotY) {
   var rect = wrap.getBoundingClientRect();
   var nearTags = getNearestTags(valence, arousal, 5);
   var nearest1 = nearTags[0];
-
-  var old = wrap.querySelectorAll('.jm-dot');
-  for (var i = 0; i < old.length; i++) wrap.removeChild(old[i]);
-  var dot = document.createElement('div');
-  dot.className = 'jm-dot';
-  dot.style.cssText = 'position:absolute;width:22px;height:22px;border-radius:50%;' +
-    'transform:translate(-50%,-50%);pointer-events:none;' +
-    'box-shadow:0 0 0 3px rgba(0,0,0,0.5),0 0 14px rgba(255,255,255,0.8);';
-  dot.style.background = nearest1.mood.col;
-  dot.style.left = dotX + 'px';
-  dot.style.top  = dotY + 'px';
-  wrap.appendChild(dot);
+  jmMoodSel = nearest1.mood;
 
   jmShowPrompt(false);
   setTrackCount(0);
@@ -1744,28 +1826,25 @@ function selectMoodPoint(valence, arousal, dotX, dotY) {
   });
   var moodTags   = Object.keys(tagMap);
   var moodGenres = Object.keys(genreMap);
+  // Always query the mood's own word, even when it is not among the five nearest
+  // tags; 15 of 24 moods otherwise never send the word the user searched for.
+  var themeWord = (nearTags[0].mood.name || '').toLowerCase().split('/')[0];
+  if (themeWord && moodTags.indexOf(themeWord) === -1) moodTags.push(themeWord);
   jmMoodTags   = moodTags;
   jmMoodGenres = moodGenres;
+  jmMoodWord   = themeWord;
 
   var searchGenres = jmGenreFilter !== null ? jmGenreFilter : moodGenres;
   var _gf = jmGenreFilter, _lo = jmGenreZoneLo, _hi = jmGenreZoneHi;
   if (jmIsPremium()) jmRefetchFn = function() {
-    return blendMoodGenre(fetchTracksByTags(moodTags, _gf, _lo, _hi), fetchTracksByGenres(searchGenres, _lo, _hi))
-      .then(function(i) { return jmSupplement(i, function() { return fetchTracksByTitleWords(moodTags, _gf, _lo, _hi); }, 500); })
-      .then(function(i) { return i.length ? i : fetchFallback(_gf); });
+    return jmMoodPool(moodTags, themeWord, searchGenres, _gf, _lo, _hi);
   };
   jmPushNativeSpec(moodTags, _gf, searchGenres);
 
   setStatus('Searching\u2026');
 
-  blendMoodGenre(fetchTracksByTags(moodTags, _gf, _lo, _hi), fetchTracksByGenres(searchGenres, _lo, _hi))
-    .then(function(i) { return jmSupplement(i, function() { return fetchTracksByTitleWords(moodTags, _gf, _lo, _hi); }, 25); })
-    .then(function(i) { return i.length ? i : fetchFallback(_gf); })
+  jmMoodPool(moodTags, themeWord, searchGenres, _gf, _lo, _hi)
     .then(function(items) {
-      for (var i = items.length - 1; i > 0; i--) {
-        var j = Math.floor(Math.random() * (i + 1));
-        var tmp = items[i]; items[i] = items[j]; items[j] = tmp;
-      }
       items = items.slice(0, jmIsPremium() ? 25 : 10);
       setTrackCount(items.length);
       if (!items.length) { setStatus('No tracks found. Check genre/mood tags in your library.'); return; }
@@ -1834,6 +1913,7 @@ function passesGenreZone(trackGenres, genres, lo, hi) {
 }
 
 function fetchTracksByGenres(genres, lo, hi) {
+  if (JM.type === 'kodi') return jmKodiByGenres(genres, lo, hi);
   if (JM.type === 'plex') {
     var distinct = [];
     var seenG = {};
@@ -1886,6 +1966,11 @@ function fetchFallback(genres) {
 }
 
 function fetchFallbackCore() {
+  if (JM.type === 'kodi') {
+    return jmKodiLibrary().then(function(all) {
+      return jmShuffle(all.slice()).slice(0, JM_POOL);
+    });
+  }
   if (JM.type === 'plex') {
     return jmFetch(JM.server + '/library/sections/' + JM.sectionId +
       '/all?type=10&sort=random&X-Plex-Container-Start=0&X-Plex-Container-Size=' + JM_POOL +
@@ -1908,6 +1993,130 @@ function fetchFallbackCore() {
     .catch(function() { return []; });
 }
 
+function textHasWord(text, word) {
+  if (!text || !word) return false;
+  var w = word.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('(?:^|[^a-z0-9])' + w + '(?=[^a-z0-9]|$)', 'i').test(text);
+}
+
+// Album-tier discovery (Jellyfin only): find albums whose own name carries the
+// mood word, then fetch their tracks by AlbumIds. Jellyfin never matches a track
+// by its album name, so this needs its own two requests.
+function fetchTracksByAlbumTitlePlex(word, genres, lo, hi) {
+  return jmFetch(JM.server + '/hubs/search?query=' + encodeURIComponent(word) +
+    '&limit=50&X-Plex-Token=' + JM.token, {headers:{'Accept':'application/json'}})
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      var hubs = (d.MediaContainer && d.MediaContainer.Hub) || [];
+      var albums = [];
+      hubs.forEach(function(h) { if (h && h.type === 'album') albums = h.Metadata || []; });
+      var ids = albums.filter(function(a) { return textHasWord(a.title, word); })
+        .map(function(a) { return a.ratingKey; }).slice(0, 5);
+      if (!ids.length) return [];
+      return Promise.all(ids.map(function(id) {
+        return jmFetch(JM.server + '/library/sections/' + JM.sectionId +
+          '/all?type=10&X-Plex-Container-Start=0&X-Plex-Container-Size=' + JM_POOL +
+          '&parentRatingKey=' + encodeURIComponent(id) +
+          '&X-Plex-Token=' + JM.token, {headers:{'Accept':'application/json'}})
+          .then(function(r) { return r.json(); })
+          .then(function(d2) { return normalizeTracks((d2.MediaContainer && d2.MediaContainer.Metadata) || []); })
+          .catch(function() { return []; });
+      })).then(function(lists) {
+        var merged = Array.prototype.concat.apply([], lists);
+        return merged.filter(function(t) { return passesGenreZone(t.Genres, genres, lo, hi); });
+      });
+    })
+    .catch(function() { return []; });
+}
+
+function fetchTracksByAlbumTitleSubsonic(word, genres, lo, hi) {
+  return jmFetch(JM.server + '/rest/search3.view?query=' + encodeURIComponent(word) +
+    '&albumCount=10' + JM.subAuth())
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      var albums = ((((d['subsonic-response'] || {}).searchResult3) || {}).album) || [];
+      var ids = albums.filter(function(a) { return textHasWord(a.name || a.title, word); })
+        .map(function(a) { return a.id; }).slice(0, 5);
+      if (!ids.length) return [];
+      return Promise.all(ids.map(function(id) {
+        return jmFetch(JM.server + '/rest/getAlbum.view?id=' + encodeURIComponent(id) + JM.subAuth())
+          .then(function(r) { return r.json(); })
+          .then(function(d2) {
+            return normalizeTracks(((((d2['subsonic-response'] || {}).album) || {}).song) || []);
+          })
+          .catch(function() { return []; });
+      })).then(function(lists) {
+        var merged = Array.prototype.concat.apply([], lists);
+        return merged.filter(function(t) { return passesGenreZone(t.Genres, genres, lo, hi); });
+      });
+    })
+    .catch(function() { return []; });
+}
+
+function fetchTracksByAlbumTitle(word, genres, lo, hi) {
+  if (!word) return Promise.resolve([]);
+  if (JM.type === 'plex') return fetchTracksByAlbumTitlePlex(word, genres, lo, hi);
+  if (JM.type === 'subsonic') return fetchTracksByAlbumTitleSubsonic(word, genres, lo, hi);
+  if (JM.type !== 'jellyfin' || !JM.token || !JM.userId) return Promise.resolve([]);
+  var p1 = new URLSearchParams({
+    userId: JM.userId, IncludeItemTypes: 'MusicAlbum', Recursive: 'true',
+    SearchTerm: word, Limit: '5'
+  });
+  return jmFetch(JM.server + '/Items?' + p1, {headers: JM.headers()})
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      var ids = (d.Items || [])
+        .filter(function(a) { return textHasWord(a.Name, word); })
+        .map(function(a) { return a.Id; });
+      if (!ids.length) return [];
+      var p2 = new URLSearchParams({
+        userId: JM.userId, IncludeItemTypes: 'Audio', Recursive: 'true',
+        SortBy: 'Random', Limit: String(JM_POOL), Fields: 'Genres,MediaSources',
+        AlbumIds: ids.join(',')
+      });
+      return jmFetch(JM.server + '/Items?' + p2, {headers: JM.headers()})
+        .then(function(r) { return r.json(); })
+        .then(function(d2) {
+          return (d2.Items || []).filter(function(t) {
+            return passesGenreZone(t.Genres, genres, lo, hi);
+          });
+        })
+        .catch(function() { return []; });
+    })
+    .catch(function() { return []; });
+}
+
+// Merge tiers in priority order, shuffling inside each tier so the hierarchy
+// survives the 10/25 slice. Tags > titles > album titles > genres.
+function jmTieredPool(tiers) {
+  var seen = {}, out = [];
+  tiers.forEach(function(list) {
+    list = (list || []).slice();
+    for (var i = list.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var tmp = list[i]; list[i] = list[j]; list[j] = tmp;
+    }
+    list.forEach(function(t) {
+      if (!t || !t.Id || seen[t.Id]) return;
+      seen[t.Id] = true;
+      out.push(t);
+    });
+  });
+  return out.slice(0, 500);
+}
+
+function jmMoodPool(moodTags, themeWord, searchGenres, gf, lo, hi) {
+  return Promise.all([
+    fetchTracksByTags(moodTags, gf, lo, hi),
+    fetchTracksByTitleWords(moodTags, gf, lo, hi),
+    fetchTracksByAlbumTitle(themeWord, gf, lo, hi),
+    fetchTracksByGenres(searchGenres, lo, hi)
+  ]).then(function(r) {
+    var out = jmTieredPool(r);
+    return out.length ? out : fetchFallback(gf);
+  });
+}
+
 function jmSupplement(base, fetchFn, limit) {
   if (base.length >= limit) return Promise.resolve(base);
   return fetchFn().then(function(more) {
@@ -1918,8 +2127,92 @@ function jmSupplement(base, fetchFn, limit) {
   });
 }
 
+var JM_KODI_PROPS = ['title','artist','album','genre','mood','duration','file','thumbnail'];
+
+function kodiToTrack(s) {
+  return {
+    Id: String(s.songid),
+    Name: s.title || '',
+    Artists: s.artist || [],
+    AlbumArtist: (s.artist && s.artist[0]) || '',
+    Album: s.album || '',
+    Genres: s.genre || [],
+    Tags: (s.mood || []).map(function(m) { return 'Mood:' + m; }),
+    RunTimeTicks: (s.duration || 0) * 10000000,
+    _kodiFile: s.file || '',
+    _kodiThumb: s.thumbnail || ''
+  };
+}
+
+function jmKodiLibrary() {
+  if (JM._kodiSongs) return Promise.resolve(JM._kodiSongs);
+  if (JM._kodiLoading) return JM._kodiLoading;
+  JM._kodiLoading = fetch('/kodi/jsonrpc', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'AudioLibrary.GetSongs',
+      params: { properties: JM_KODI_PROPS, limits: { start: 0, end: 30000 } }
+    })
+  }).then(function(r) { return r.json(); })
+    .then(function(d) {
+      var songs = (d.result && d.result.songs) || [];
+      JM._kodiSongs = songs.map(kodiToTrack);
+      var gc = {};
+      JM._kodiSongs.forEach(function(t) { (t.Genres || []).forEach(function(g) { if (g) gc[g] = true; }); });
+      jmGenreCache = Object.keys(gc);
+      return JM._kodiSongs;
+    })
+    .catch(function() { return []; });
+  return JM._kodiLoading;
+}
+
+function jmShuffle(a) {
+  for (var i = a.length - 1; i > 0; i--) {
+    var j = Math.floor(Math.random() * (i + 1));
+    var t = a[i]; a[i] = a[j]; a[j] = t;
+  }
+  return a;
+}
+
+function jmKodiByTags(tags, genres, lo, hi) {
+  var wanted = {};
+  tags.forEach(function(t) { wanted[String(t).toLowerCase()] = true; });
+  return jmKodiLibrary().then(function(all) {
+    var tracks = all.filter(function(t) {
+      var m = deriveTagMood(t);
+      return m && wanted[m.name.toLowerCase()];
+    });
+    if (genres && genres.length) {
+      tracks = tracks.filter(function(t) { return passesGenreZone(t.Genres, genres, lo, hi); });
+    }
+    return jmShuffle(tracks);
+  });
+}
+
+function jmKodiByGenres(genres, lo, hi) {
+  return jmKodiLibrary().then(function(all) {
+    return jmShuffle(all.filter(function(t) { return passesGenreZone(t.Genres, genres, lo, hi); }))
+              .slice(0, JM_POOL);
+  });
+}
+
+function jmKodiByTitleWords(tags) {
+  return jmKodiLibrary().then(function(all) {
+    var seen = {}, out = [];
+    tags.forEach(function(tag) {
+      var needle = String(tag).toLowerCase();
+      all.filter(function(t) { return (t.Name || '').toLowerCase().indexOf(needle) !== -1; })
+         .slice(0, 5)
+         .forEach(function(t) { if (!seen[t.Id]) { seen[t.Id] = true; out.push(t); } });
+    });
+    return jmShuffle(out);
+  });
+}
+
 function fetchTracksByTags(tags, genres, lo, hi) {
   if (!tags.length) return Promise.resolve([]);
+  if (JM.type === 'kodi') return jmKodiByTags(tags, genres, lo, hi);
   if (JM.type === 'plex') {
     var expandedP = [];
     var seenTag = {};
@@ -1994,6 +2287,7 @@ function fetchTracksByTitleWords(tags, genres, lo, hi) {
 
 function fetchTracksByTitleWordsCore(tags) {
   if (!tags.length) return Promise.resolve([]);
+  if (JM.type === 'kodi') return jmKodiByTitleWords(tags);
   if (JM.type === 'plex') {
     var promises = tags.map(function(tag) {
       return jmFetch(JM.server + '/library/sections/' + JM.sectionId +
@@ -2211,7 +2505,7 @@ function transitionToLibraryWideMoodSearch(pool) {
   jmGenrePinned = false;
   jmMoodTags = tags;
   jmMoodGenres = moodGenres;
-  placeDotForMood(mood);
+  jmMoodSel = mood;
   jmRefetchFn = function() { return librarywideMoodSearch(tags, seedGenres, moodGenres, isElectronicZone, majorIdx, majorIdx); };
   jmPushNativeSpec(tags, seedGenres, moodGenres);
   return librarywideMoodSearch(tags, seedGenres, moodGenres, isElectronicZone, majorIdx, majorIdx);
@@ -2287,7 +2581,7 @@ function deriveSearchOriginFromTrack(item, g) {
     });
     _tags   = Object.keys(tagMap);
     _genres = Object.keys(genreMap);
-    placeDotForMood(mood);
+    jmMoodSel = mood;
   }
   var zone = highlightGenreBarForGenres(g);
   var majorIdx = zone.idx;
@@ -2401,6 +2695,17 @@ function withResolvedGenres(item, cb) {
   function doSearch(q) {
     if (!JM.token) return;
     var moods = matchMoods(q);
+    if (JM.type === 'kodi') {
+      jmKodiLibrary().then(function(all) {
+        var ql = q.toLowerCase();
+        var songs = all.filter(function(t) {
+          return (t.Name || '').toLowerCase().indexOf(ql) !== -1;
+        });
+        songs = jmRankAndCap(songs, q, function(t) { return t.Name; }, 6);
+        renderSuggestions(songs.concat(moods));
+      });
+      return;
+    }
     if (JM.type === 'plex') {
       jmFetch(JM.server + '/hubs/search?query=' + encodeURIComponent(q) +
         '&limit=250&X-Plex-Token=' + JM.token, {headers:{'Accept':'application/json'}})
@@ -2471,6 +2776,12 @@ function withResolvedGenres(item, cb) {
   function renderSuggestions(items) {
     suggest.innerHTML = '';
     if (!items.length) { suggest.style.display = 'none'; return; }
+    // A mood matched by name outranks tracks: typing "christmas" should offer
+    // Christmassy, not ten songs that happen to carry the word in the title.
+    if (items.some(function(i) { return i._kind === 'mood' && !i._viaTag; })) {
+      var named = items.filter(function(i) { return i._kind === 'mood' && !i._viaTag; });
+      items = named.concat(items.filter(function(i) { return named.indexOf(i) === -1; }));
+    }
     items.slice(0, 10).forEach(function(item) {
       var div = document.createElement('div');
       div.className = 'jm-sug-item';
@@ -2525,7 +2836,7 @@ function withResolvedGenres(item, cb) {
       jmMoodTags = null; jmMoodGenres = null;
 
       var scopeMood = derivePoolMood(tracks);
-      if (scopeMood) { placeDotForMood(scopeMood); jmMoodGenres = scopeMood.genres; }
+      if (scopeMood) { jmMoodSel = scopeMood; jmMoodGenres = scopeMood.genres; }
 
       var zone = highlightGenreBarForGenres(poolGenres(tracks));
       if (zone.idx !== -1) {
@@ -2562,17 +2873,36 @@ function withResolvedGenres(item, cb) {
     jmScopePool = null; jmScopeName = null;
     withResolvedGenres(item, function(g) {
       var _refetchFn = deriveSearchOriginFromTrack(item, g);
+      // Queue like every other selection. A song tapped from search used to call
+      // startPlayback(), which rebuilt the native queue and cut whatever was
+      // playing, so searching looked like it fought the mood wheel. jmQueueAhead()
+      // starts playback by itself when nothing is loaded, so the empty state is
+      // unchanged. This also keeps the "Up next" label in step with what will
+      // actually play.
+      var gen = jmGeneration;
+      var picked = item;
+      var wasPlaying = jmPlaylist.length > 0;
+      // An explicit choice is never filtered out for having played before.
+      var playedIdx = jmPlayedIds.indexOf(picked.Id);
+      if (playedIdx !== -1) jmPlayedIds.splice(playedIdx, 1);
       if (jmIsPremium()) {
         jmRefetchFn = _refetchFn;
-        startPlayback([item]);
+        jmQueueAhead([picked]);
+        if (wasPlaying) setStatus('Queued next \u266a');
         return;
       }
       setStatus('Searching\u2026');
       _refetchFn().then(function(more) {
-        var seen = {}; seen[item.Id] = true;
-        var all = [item].concat(more.filter(function(t) { return !seen[t.Id]; })).slice(0, 10);
-        startPlayback(all);
-      }).catch(function() { startPlayback([item]); });
+        if (gen !== jmGeneration) return;
+        var seen = {}; seen[picked.Id] = true;
+        var all = [picked].concat(more.filter(function(t) { return !seen[t.Id]; })).slice(0, 10);
+        jmQueueAhead(all);
+        if (wasPlaying) setStatus('Queued next \u266a');
+      }).catch(function() {
+        if (gen !== jmGeneration) return;
+        jmQueueAhead([picked]);
+        if (wasPlaying) setStatus('Queued next \u266a');
+      });
     });
   }
 })();
@@ -2594,8 +2924,9 @@ function withResolvedGenres(item, cb) {
     'transform:translate(-50%,-50%);pointer-events:none;' +
     'box-shadow:0 0 0 3px rgba(0,0,0,0.5),0 0 14px rgba(255,255,255,0.8);opacity:0.5;';
   dot.style.background = nearest1.mood.col;
-  dot.style.left = (savedMood.v * 100) + '%';
-  dot.style.top = ((1 - savedMood.a) * 100) + '%';
+  var savedPt = squareToDisc(savedMood.v, savedMood.a);
+  dot.style.left = (savedPt[0] * 100) + '%';
+  dot.style.top  = (savedPt[1] * 100) + '%';
   wrap.appendChild(dot);
 
   var tagMap = {}, genreMap = {};
@@ -2603,8 +2934,13 @@ function withResolvedGenres(item, cb) {
     tagMap[t.tag] = true;
     (t.mood.genres || []).forEach(function(g) { genreMap[g] = true; });
   });
-  jmMoodTags = Object.keys(tagMap);
+  var restoredWord = (nearest1.mood.name || '').toLowerCase().split('/')[0];
+  var restoredTags = Object.keys(tagMap);
+  if (restoredWord && restoredTags.indexOf(restoredWord) === -1) restoredTags.push(restoredWord);
+  jmMoodTags = restoredTags;
   jmMoodGenres = Object.keys(genreMap);
+  jmMoodWord = restoredWord;
+  jmMoodSel = nearest1.mood;
 
   if (savedGenre && typeof savedGenre.lo === 'number') {
     var n = GENRES.length, lo = savedGenre.lo, hi = savedGenre.hi;
@@ -2645,20 +2981,12 @@ function withResolvedGenres(item, cb) {
     var searchGenres = jmGenreFilter !== null ? jmGenreFilter : moodGenres;
     var _gf = jmGenreFilter, _lo = jmGenreZoneLo, _hi = jmGenreZoneHi;
     if (jmIsPremium()) jmRefetchFn = function() {
-      return blendMoodGenre(fetchTracksByTags(moodTags, _gf, _lo, _hi), fetchTracksByGenres(searchGenres, _lo, _hi))
-        .then(function(i) { return jmSupplement(i, function() { return fetchTracksByTitleWords(moodTags, _gf, _lo, _hi); }, 500); })
-        .then(function(i) { return i.length ? i : fetchFallback(_gf); });
+      return jmMoodPool(moodTags, jmMoodWord, searchGenres, _gf, _lo, _hi);
     };
     jmPushNativeSpec(moodTags, _gf, searchGenres);
     setStatus('Searching…');
-    blendMoodGenre(fetchTracksByTags(moodTags, _gf, _lo, _hi), fetchTracksByGenres(searchGenres, _lo, _hi))
-      .then(function(i) { return jmSupplement(i, function() { return fetchTracksByTitleWords(moodTags, _gf, _lo, _hi); }, 25); })
-      .then(function(i) { return i.length ? i : fetchFallback(_gf); })
+    jmMoodPool(moodTags, jmMoodWord, searchGenres, _gf, _lo, _hi)
       .then(function(items) {
-        for (var i = items.length - 1; i > 0; i--) {
-          var j = Math.floor(Math.random() * (i + 1));
-          var tmp = items[i]; items[i] = items[j]; items[j] = tmp;
-        }
         items = items.slice(0, jmIsPremium() ? 25 : 10);
         setTrackCount(items.length);
         if (!items.length) { setStatus('No tracks found.'); return; }
@@ -2674,6 +3002,13 @@ window.jmNativePrev = function() {
   jmPlayIdx = Math.max(0, jmPlayIdx - 1);
   jmPlayTrack(jmPlayIdx, jmGeneration);
 };
+
+if (JM.type === 'kodi' && JM.token) {
+  jmKodiLibrary().then(function(all) {
+    document.getElementById('jmStatus').textContent =
+      all.length ? all.length + ' audio tracks in library' : 'Connected to Kodi';
+  });
+}
 window.jmTryNativeRehydrate = jmTryNativeRehydrate;
 window.jmNativeOnTransition  = jmNativeOnTransition;
 
