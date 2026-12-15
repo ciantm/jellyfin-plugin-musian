@@ -256,7 +256,7 @@ body { background:#111; color:#fff; font-family:sans-serif; min-height:100vh; ov
     <a href="#" onclick="if(window.Capacitor){try{localStorage.removeItem('jm_auth');}catch(e){}if(window.NativeMedia&&window.NativeMedia.clearCredentials){try{window.NativeMedia.clearCredentials();}catch(e){}}window.location.href='index.html';}else if(window.JM&&JM.type==='kodi'){try{localStorage.removeItem('jm_auth');}catch(e){}window.location.href='index.html';}else{history.back();}return false;" style="color:#555;font-size:0.8em;text-decoration:none;">&#8592; Back</a>
     <a id="jmLogoutLink" href="#" onclick="return jmLogout();" style="color:#555;font-size:0.8em;text-decoration:none;"><svg viewBox="0 0 24 24" width="0.9em" height="0.9em" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-0.12em;margin-right:3px"><path d="M15 3h4a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1h-4"/><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/></svg>Logout</a>
   </div>
-  <div id="jmVersionLine" style="margin-top:8px;font-size:0.65em;color:#555;text-align:center;">v3.3.9</div>
+  <div id="jmVersionLine" style="margin-top:8px;font-size:0.65em;color:#555;text-align:center;">v3.3.10</div>
 
   <a id="jmAndroidCta" href="https://play.google.com/store/apps/details?id=com.musian.app"
      target="_blank" rel="noopener"
@@ -448,10 +448,11 @@ var JM = {
       '&DeviceId=jm1' +
       '&MaxStreamingBitrate=140000000' +
       '&Container=mp3,aac,m4a,flac,ogg,opus,webma,webm,wav' +
-      '&AudioCodec=aac,mp3,flac,opus,vorbis' +
+      '&AudioCodec=mp3' +
       '&TranscodingContainer=mp3' +
       '&TranscodingProtocol=http' +
-      '&api_key=' + this.token;
+      '&ApiKey=' + encodeURIComponent(this.token) +
+      '&api_key=' + encodeURIComponent(this.token);
   },
   artUrl: function(item) {
     if (!item) return null;
@@ -1369,47 +1370,10 @@ function jmUpdateUpNext(idx) {
   }
 }
 
-var jmAudioBlobUrl = null;
-var jmAudioUseLegacyQuery = false;
-function jmReleaseAudioBlob() {
-  if (jmAudioBlobUrl) { try { URL.revokeObjectURL(jmAudioBlobUrl); } catch(e) {} jmAudioBlobUrl = null; }
-}
 function jmLoadAudioSource(url, item, gen) {
-  function playFrom(src) {
-    if (gen !== undefined && gen !== jmGeneration) return;
-    jmAudio.src = src;
-    jmAudio.play().catch(function() {});
-  }
-  if (jmAudioUseLegacyQuery || JM.type !== 'jellyfin' || !JM.token) {
-    jmReleaseAudioBlob();
-    playFrom(url);
-    return;
-  }
-  var ctrl = new AbortController();
-  var tid = setTimeout(function() { ctrl.abort(); }, 30000);
-  fetch(url, { headers: JM.headers(), signal: ctrl.signal })
-    .then(function(r) {
-      if (r.status === 401 || r.status === 403) throw new Error('legacy');
-      if (!r.ok) throw new Error('http ' + r.status);
-      return r.blob();
-    })
-    .then(function(blob) {
-      clearTimeout(tid);
-      if (gen !== undefined && gen !== jmGeneration) return;
-      jmReleaseAudioBlob();
-      jmAudioBlobUrl = URL.createObjectURL(blob);
-      playFrom(jmAudioBlobUrl);
-    })
-    .catch(function(e) {
-      clearTimeout(tid);
-      if (gen !== undefined && gen !== jmGeneration) return;
-      if (e && e.message === 'legacy') {
-        jmAudioUseLegacyQuery = true;
-        playFrom(url);
-      } else {
-        playFrom(url);
-      }
-    });
+  if (gen !== undefined && gen !== jmGeneration) return;
+  jmAudio.src = url;
+  jmAudio.play().catch(function() {});
 }
 
 function jmPlayTrack(idx, gen) {
@@ -1588,7 +1552,6 @@ document.getElementById('jmStopBtn').addEventListener('click', function() {
   jmGeneration++;
   jmUserPaused = false;
   jmAudio.pause(); jmAudio.src = '';
-  jmReleaseAudioBlob();
   jmPlaylist = [];
   document.getElementById('jmSearch').placeholder = 'Search song\u2026';
   document.getElementById('jmControls').style.display = 'none';
