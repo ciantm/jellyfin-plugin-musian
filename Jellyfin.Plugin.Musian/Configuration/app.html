@@ -256,7 +256,7 @@ body { background:#111; color:#fff; font-family:sans-serif; min-height:100vh; ov
     <a href="#" onclick="if(window.Capacitor){try{localStorage.removeItem('jm_auth');}catch(e){}if(window.NativeMedia&&window.NativeMedia.clearCredentials){try{window.NativeMedia.clearCredentials();}catch(e){}}window.location.href='index.html';}else if(window.JM&&JM.type==='kodi'){try{localStorage.removeItem('jm_auth');}catch(e){}window.location.href='index.html';}else{history.back();}return false;" style="color:#555;font-size:0.8em;text-decoration:none;">&#8592; Back</a>
     <a id="jmLogoutLink" href="#" onclick="return jmLogout();" style="color:#555;font-size:0.8em;text-decoration:none;"><svg viewBox="0 0 24 24" width="0.9em" height="0.9em" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-0.12em;margin-right:3px"><path d="M15 3h4a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1h-4"/><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/></svg>Logout</a>
   </div>
-  <div id="jmVersionLine" style="margin-top:8px;font-size:0.65em;color:#555;text-align:center;">v3.3.10</div>
+  <div id="jmVersionLine" style="margin-top:8px;font-size:0.65em;color:#555;text-align:center;">v3.3.23</div>
 
   <a id="jmAndroidCta" href="https://play.google.com/store/apps/details?id=com.musian.app"
      target="_blank" rel="noopener"
@@ -906,6 +906,73 @@ function getNearestTags(vx, vy, count) {
   return all.slice(0, count);
 }
 
+// Tap zone: 50% of the wheel radius/half quadrant width in normalized coords.
+var JM_ZONE_R2 = 0.25 * 0.25;
+function pointInMoodZone(px, py, ax, ay) {
+  var dx = px - ax, dy = py - ay;
+  return (dx*dx + dy*dy) <= JM_ZONE_R2;
+}
+function getTagsInZone(ax, ay, count) {
+  var all = [];
+  MOODS.forEach(function(m) {
+    (m.tags || []).forEach(function(t) {
+      var c = TAG_COORDS[t] || [m.x, m.y];
+      var dp = squareToDisc(c[0], c[1]);
+      if (!pointInMoodZone(dp[0], dp[1], ax, ay)) return;
+      var dx = ax - dp[0], dy = ay - dp[1];
+      all.push({tag:t, mood:m, x:c[0], y:c[1], dist:dx*dx+dy*dy});
+    });
+  });
+  all.sort(function(a,b){ return a.dist - b.dist; });
+  return all.slice(0, count);
+}
+function moodInZone(mood) {
+  if (!jmMoodZone || !mood) return true;
+  var dp = squareToDisc(mood.x, mood.y);
+  return pointInMoodZone(dp[0], dp[1], jmMoodZone.x, jmMoodZone.y);
+}
+function trackMoods(item) {
+  var tags = (item.Tags || [])
+    .filter(function(t) { return /^(album)?mood:/i.test(t); })
+    .map(function(t) { return t.slice(t.indexOf(':')+1).toLowerCase(); })
+    .filter(function(t) { return !/^not[\s_]/i.test(t); });
+  var moods = [], seen = {};
+  tags.forEach(function(t) {
+    var m = TAG_TO_MOOD[t];
+    if (m && !seen[m.name]) { seen[m.name] = true; moods.push(m); }
+  });
+  if (moods.length) return moods;
+  var gm = findMoodForGenres(item.Genres);
+  return gm ? [gm] : [];
+}
+function trackInZone(item) {
+  if (!jmMoodZone) return true;
+  var moods = trackMoods(item);
+  if (!moods.length) return false;
+  return moods.some(function(m) { return moodInZone(m); });
+}
+function deriveZoneTrackMood(item) {
+  var moods = trackMoods(item);
+  if (!moods.length) return null;
+  if (jmMoodZone) {
+    for (var i = 0; i < moods.length; i++) {
+      if (moodInZone(moods[i])) return moods[i];
+    }
+  }
+  return deriveTrackMood(item);
+}
+function jmZonePool(fetchBatch) {
+  return Promise.resolve().then(fetchBatch).then(function(list) {
+    var accepted = [], seen = {};
+    (list || []).forEach(function(t) {
+      if (!t || !t.Id || seen[t.Id]) return;
+      seen[t.Id] = true;
+      if (trackInZone(t)) accepted.push(t);
+    });
+    return jmShuffle(accepted).slice(0, JM_POOL);
+  }).catch(function() { return []; });
+}
+
 var GENRES = [
   { name:'Classical',          genres:['Classical','Opera','Orchestral','Baroque','Symphony'] },
   { name:'Folk & Country',     genres:['Folk','Country','Ballad'] },
@@ -932,6 +999,9 @@ var jmGenrePinned  = false;
 var jmMoodTags   = null;
 var jmMoodWord   = null;
 var jmMoodSel    = null;
+var jmMoodMode   = null; // 'tap' | 'song' | 'album' | 'similar' | 'genre' | 'artist' | 'pool'
+var jmMoodAnchor = null; // { x, y, mood } in normalized wheel coordinates (0..1)
+var jmMoodZone   = null; // { x, y } anchor point for zone filtering
 var jmMoodLabels = [];
 
 (function() {
@@ -962,6 +1032,9 @@ var jmMoodLabels = [];
     var rel  = (clientX - rect.left) / rect.width;
     var idx  = Math.floor(rel * n);
     idx = Math.max(0, Math.min(n - 1, idx));
+    // Genre filtering never moves the mood anchor; it also freezes any album
+    // per-song movement until the next explicit mood action.
+    jmMoodMode = jmMoodAnchor ? 'genre' : null;
 
     if (idx === genreLastIdx) { genreTapCount++; } else { genreLastIdx = idx; genreTapCount = 1; }
     clearTimeout(genreTapTimer);
@@ -981,10 +1054,12 @@ var jmMoodLabels = [];
       if (jmMoodGenres !== null) {
         setStatus('Searching\u2026'); setTrackCount(0);
         var moodT = jmMoodTags || [];
-        fetchTracksByTags(moodT)
-          .then(function(i) { return i.length ? i : fetchTracksByGenres(jmMoodGenres); })
-          .then(function(i) { return i.length ? i : fetchFallback(); })
-          .then(function(i) { i = i.slice(0, jmIsPremium() ? 25 : 10); setTrackCount(i.length); if (!i.length) { setStatus('No tracks found.'); return; } jmQueueAhead(i); })
+        jmZonePool(function() {
+          return fetchTracksByTags(moodT)
+            .then(function(i) { return i.length ? i : fetchTracksByGenres(jmMoodGenres); })
+            .then(function(i) { return i.length ? i : fetchFallback(); });
+        })
+          .then(function(i) { i = i.slice(0, jmIsPremium() ? 25 : 10); setTrackCount(i.length); if (!i.length) { setStatus('No tracks found.'); return; } jmQueueAhead(i); jmDoneSearching(); })
           .catch(function() { setStatus('Could not fetch tracks.'); });
       }
       return;
@@ -1027,20 +1102,23 @@ var jmMoodLabels = [];
       setStatus('Searching\u2026');
       setTrackCount(0);
       var genreG = jmGenreFilter, moodG = jmMoodGenres, moodT = jmMoodTags || [];
-      if (jmIsPremium()) jmRefetchFn = function() {
+      function genreBatch() {
         return fetchTracksByTags(moodT, genreG, lo, hi)
-          .then(function(i) { return i.length ? i : fetchTracksByGenres(genreG, lo, hi); })
-          .then(function(i) { return i.length ? i : fetchFallback(genreG); });
+          .then(function(items) { return items.length > 0 ? items : fetchTracksByGenres(genreG, lo, hi); })
+          .then(function(items) { return items.length > 0 ? items : fetchTracksByGenres(moodG, lo, hi); })
+          .then(function(items) { return items.length > 0 ? items : fetchFallback(genreG); });
+      }
+      if (jmIsPremium()) jmRefetchFn = function() {
+        return jmZonePool(genreBatch);
       };
       jmPushNativeSpec(moodT, genreG, moodG);
-      fetchTracksByTags(moodT, genreG, lo, hi)
-        .then(function(items) { return items.length > 0 ? items : fetchTracksByGenres(genreG, lo, hi); })
-        .then(function(items) { return items.length > 0 ? items : fetchTracksByGenres(moodG, lo, hi); })
-        .then(function(items) { return items.length > 0 ? items : fetchFallback(genreG); })
+      jmZonePool(genreBatch)
         .then(function(items) {
+          items = items.slice(0, jmIsPremium() ? 25 : 10);
           setTrackCount(items.length);
           if (!items.length) { setStatus('No tracks found.'); return; }
           jmQueueAhead(items);
+          jmDoneSearching();
         })
         .catch(function() { setStatus('Could not fetch tracks.'); });
     }
@@ -1380,6 +1458,7 @@ function jmPlayTrack(idx, gen) {
   if (gen !== jmGeneration) return;
   if (idx >= jmPlaylist.length) {
     jmPlaylist = [];
+    clearMoodAnchor();
     setStatus('Playlist ended. Tap the wheel to play again.');
     document.getElementById('jmSearch').placeholder = 'Search song\u2026';
     document.getElementById('jmControls').style.display = 'none';
@@ -1395,8 +1474,10 @@ function jmPlayTrack(idx, gen) {
   var item = jmPlaylist[idx];
   jmPlayedIds.push(item.Id);
   if (jmPlayedIds.length > 500) jmPlayedIds = jmPlayedIds.slice(-500);
+  setStatus('');
   if (jmIsPremium() && jmRefetchFn && !jmFetching && jmPlaylist.length - idx <= 1) {
     jmFetching = true;
+    setStatus('Searching\u2026');
     var _gen = gen;
     jmRefetchFn().then(function(more) {
       if (_gen !== jmGeneration) return;
@@ -1411,7 +1492,8 @@ function jmPlayTrack(idx, gen) {
         jmNativeQueueTracks(more);
         jmUpdateUpNext(idx);
       }
-    }).catch(function() { if (_gen === jmGeneration) jmFetching = false; });
+      setStatus('');
+    }).catch(function() { if (_gen === jmGeneration) { jmFetching = false; setStatus(''); } });
   }
   var artist = (item.Artists && item.Artists[0]) || item.AlbumArtist || '';
   var url = JM.streamUrl(item);
@@ -1429,7 +1511,6 @@ function jmPlayTrack(idx, gen) {
   document.getElementById('jmControls').style.display = 'block';
   jmSetNowPlayingArt(item);
   jmUpdateUpNext(idx);
-  setStatus('Playing \u266a');
   jmUpdateMediaSession(item);
   jmUpdatePersistentBar(item);
   jmShowMoodTransition(item);
@@ -1437,10 +1518,16 @@ function jmPlayTrack(idx, gen) {
 
 function jmShowMoodTransition(item) {
   clearMoodLabels();
-  // The dot follows playback, not selection: it moves when a track starts,
-  // to that track's mood, falling back to the mood that built the queue.
-  var dotMood = deriveTrackMood(item) || jmMoodSel;
-  if (dotMood) placeDotForMood(dotMood);
+  // Only album search moves the anchor by song; every other mode keeps the
+  // mood point fixed until tapped, searched, or cleared.
+  if (jmMoodMode === 'album' && item) {
+    applyAlbumTrackMood(item);
+    showMoodLabelsForMood(deriveZoneTrackMood(item) || jmMoodSel);
+  } else {
+    ensureMoodAnchorDot();
+    removeTrackMoodDot();
+    if (item) showMoodLabelsForMood(deriveZoneTrackMood(item) || jmMoodSel);
+  }
   jmShowPrompt(true);
   showAnchorDotAtIndex(jmGenreZoneIdx);
   placeGenreDot((item && item.Genres) || []);
@@ -1470,11 +1557,12 @@ function jmNativeUpdateUI(idx) {
   document.getElementById('jmControls').style.display = 'block';
   jmSetNowPlayingArt(item);
   jmUpdateUpNext(idx);
-  setStatus('Playing \u266a');
+  setStatus('');
   jmUpdatePersistentBar(item);
   jmShowMoodTransition(item);
   if (window.NativeMedia && jmIsPremium() && jmRefetchFn && !jmFetching && jmPlaylist.length - idx <= 1) {
     jmFetching = true;
+    setStatus('Searching\u2026');
     var _gen = jmGeneration;
     jmRefetchFn().then(function(more) {
       if (_gen !== jmGeneration) return;
@@ -1489,7 +1577,8 @@ function jmNativeUpdateUI(idx) {
         jmNativeQueueTracks(more);
         jmUpdateUpNext(idx);
       }
-    }).catch(function() { if (_gen === jmGeneration) jmFetching = false; });
+      setStatus('');
+    }).catch(function() { if (_gen === jmGeneration) { jmFetching = false; setStatus(''); } });
   }
 }
 
@@ -1574,6 +1663,7 @@ document.getElementById('jmStopBtn').addEventListener('click', function() {
   jmScopePool = null;
   jmScopeName = null;
   try { localStorage.removeItem('jmLastMood'); localStorage.removeItem('jmLastGenre'); } catch(e) {}
+  clearMoodAnchor();
   jmShowPrompt(true);
   document.getElementById('jmResumeBtn').style.display = 'none';
   var hl = document.getElementById('jmGenreHighlight');
@@ -1596,7 +1686,14 @@ document.getElementById('jmSimilarBtn').addEventListener('click', function() {
     return;
   }
   withResolvedGenres(item, function(g) {
-    var refetchFn = deriveSearchOriginFromTrack(item, g);
+    var refetchFn;
+    if (jmMoodAnchor) {
+      // Similar keeps the existing mood anchor and searches within it.
+      jmMoodMode = 'similar';
+      refetchFn = makeMoodRefetchFromState();
+    } else {
+      refetchFn = deriveSearchOriginFromTrack(item, g, 'similar');
+    }
     jmRefetchFn = refetchFn;
     setStatus('Searching…');
     refetchFn().then(function(more) {
@@ -1605,6 +1702,7 @@ document.getElementById('jmSimilarBtn').addEventListener('click', function() {
       if (!more.length) { setStatus('No similar tracks found.'); return; }
       setTrackCount(more.length);
       jmQueueAhead(more);
+      jmDoneSearching();
     }).catch(function() { setStatus('Could not fetch tracks.'); });
   });
 });
@@ -1726,61 +1824,26 @@ function selectMoodPoint(valence, arousal, dotX, dotY) {
     });
   }
 
-  if (jmIsPremium()) try { localStorage.setItem('jmLastMood', JSON.stringify({v:valence,a:arousal})); } catch(e) {}
-  document.getElementById('jmResumeBtn').style.display = 'none';
-
   var wrap = document.getElementById('jmWheelWrap');
   var rect = wrap.getBoundingClientRect();
-  var nearTags = getNearestTags(valence, arousal, 5);
+  var anchorX = rect.width ? (dotX / rect.width) : valence;
+  var anchorY = rect.height ? (dotY / rect.height) : (1 - arousal);
+  var nearTags = getTagsInZone(anchorX, anchorY, 5);
+  if (!nearTags.length) nearTags = getNearestTags(valence, arousal, 1);
   var nearest1 = nearTags[0];
   jmMoodSel = nearest1.mood;
+  setMoodAnchor(anchorX, anchorY, nearest1.mood, 'tap');
+  if (jmIsPremium()) try {
+    localStorage.setItem('jmLastMood', JSON.stringify({
+      v: valence, a: arousal, x: anchorX, y: anchorY, mode: 'tap'
+    }));
+  } catch(e) {}
+  document.getElementById('jmResumeBtn').style.display = 'none';
 
   jmShowPrompt(false);
   setTrackCount(0);
 
   clearMoodLabels();
-  var n = nearTags.length;
-  var labelPts = nearTags.map(function(t) {
-    var dp = squareToDisc(t.x, t.y);
-    return [dp[0] * rect.width, dp[1] * rect.height];
-  });
-  var minD = rect.width * 0.15;
-  for (var iter = 0; iter < 20; iter++) {
-    for (var a = 0; a < labelPts.length; a++) {
-      for (var b = a+1; b < labelPts.length; b++) {
-        var ddx = labelPts[b][0]-labelPts[a][0], ddy = labelPts[b][1]-labelPts[a][1];
-        var dist = Math.sqrt(ddx*ddx+ddy*ddy);
-        if (dist < minD && dist > 0) {
-          var push = (minD-dist)/2+1;
-          var nx = ddx/dist*push, ny = ddy/dist*push;
-          labelPts[a][0]-=nx; labelPts[a][1]-=ny;
-          labelPts[b][0]+=nx; labelPts[b][1]+=ny;
-        }
-      }
-    }
-  }
-  nearTags.forEach(function(t, idx) {
-    var el = document.createElement('div');
-    el.className = 'jm-mlabel';
-    el.textContent = t.tag;
-    el.style.cssText = 'position:absolute;pointer-events:none;font-size:0.68em;font-weight:600;' +
-      'letter-spacing:0.1em;text-transform:uppercase;color:' + t.mood.col + ';' +
-      'text-shadow:0 0 12px #000,0 0 4px #000;transform:translate(-50%,-50%);' +
-      'transition:opacity 0.6s;opacity:0;white-space:nowrap;';
-    el.style.left = labelPts[idx][0] + 'px';
-    el.style.top  = labelPts[idx][1] + 'px';
-    wrap.appendChild(el);
-    jmMoodLabels.push(el);
-    setTimeout(function() { el.style.opacity = '0.85'; }, 30 + (n-1-idx) * 400);
-  });
-
-  var wordsIn = 30 + (n-1) * 400 + 600;
-  var HOLD_MS = 4000;
-  if (jmLabelDismissTimer) clearTimeout(jmLabelDismissTimer);
-  jmLabelDismissTimer = setTimeout(function() {
-    jmLabelDismissTimer = null;
-    clearMoodLabels();
-  }, wordsIn + HOLD_MS);
 
   var tagMap = {}, genreMap = {};
   nearTags.forEach(function(t) {
@@ -1812,6 +1875,7 @@ function selectMoodPoint(valence, arousal, dotX, dotY) {
       setTrackCount(items.length);
       if (!items.length) { setStatus('No tracks found. Check genre/mood tags in your library.'); return; }
       jmQueueAhead(items);
+      jmDoneSearching();
     })
     .catch(function(e) {
       console.error('[Musian]', e);
@@ -1830,17 +1894,87 @@ var svg = document.getElementById('jmSvgWheel');
 svg.addEventListener('click',    function(e) { handleInteraction(e.clientX, e.clientY); });
 svg.addEventListener('touchend', function(e) { e.preventDefault(); var t = e.changedTouches[0]; handleInteraction(t.clientX, t.clientY); });
 
-function clearMoodLabels() {
+function clearMoodLabels(immediate) {
   if (jmLabelDismissTimer) { clearTimeout(jmLabelDismissTimer); jmLabelDismissTimer = null; }
   var n = jmMoodLabels.length;
   jmMoodLabels.forEach(function(el, idx) {
+    if (immediate) { if (el.parentNode) el.parentNode.removeChild(el); return; }
     var delay = (n-1-idx) * 200;
     setTimeout(function() { el.style.opacity = '0'; }, delay);
     setTimeout(function() { if (el.parentNode) el.parentNode.removeChild(el); }, delay + 600);
   });
   jmMoodLabels = [];
 }
+function showMoodLabels(nearTags, centerPt) {
+  if (!nearTags || !nearTags.length) return;
+  clearMoodLabels(true);
+  var wrap = document.getElementById('jmWheelWrap');
+  var rect = wrap.getBoundingClientRect();
+  var n = nearTags.length;
+  var center = centerPt || jmMoodAnchor || { x: 0.5, y: 0.5 };
+  var ax = center.x * rect.width;
+  var ay = center.y * rect.height;
+  var r = rect.width * 0.112;
+  var nearH = Math.min(ax, rect.width - ax);
+  var nearV = Math.min(ay, rect.height - ay);
+  var angles = nearH < nearV
+    ? [-90, -18, 54, 126, 198]
+    : [0, 72, 144, 216, 288];
+  var placed = [];
+  nearTags.forEach(function(t, idx) {
+    var el = document.createElement('div');
+    el.className = 'jm-mlabel';
+    el.textContent = t.tag;
+    el.style.cssText = 'position:absolute;pointer-events:none;font-size:0.68em;font-weight:600;' +
+      'letter-spacing:0.1em;text-transform:uppercase;color:' + t.mood.col + ';' +
+      'text-shadow:0 0 12px #000,0 0 4px #000;' +
+      'transition:opacity 0.6s;opacity:0;white-space:nowrap;';
+    wrap.appendChild(el);
+    jmMoodLabels.push(el);
+    var rad = angles[idx % angles.length] * Math.PI / 180;
+    var cos = Math.cos(rad);
+    var sx = ax + cos * r;
+    var sy = ay + Math.sin(rad) * r;
+    var w = el.offsetWidth, h = el.offsetHeight;
+    var left = cos > 0.2 ? sx : (cos < -0.2 ? sx - w : sx - w/2);
+    var top = sy - h/2;
+    el.style.textAlign = cos > 0.2 ? 'left' : (cos < -0.2 ? 'right' : 'center');
+    placed.push({ el: el, left: left, top: top, w: w, h: h });
+    setTimeout(function() { el.style.opacity = '0.85'; }, 30 + (n-1-idx) * 400);
+  });
+  var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  placed.forEach(function(p) {
+    minX = Math.min(minX, p.left);
+    minY = Math.min(minY, p.top);
+    maxX = Math.max(maxX, p.left + p.w);
+    maxY = Math.max(maxY, p.top + p.h);
+  });
+  var dx = 0, dy = 0, m = 2;
+  if (minX < m) dx = m - minX;
+  if (maxX + dx > rect.width - m) dx = rect.width - m - maxX;
+  if (minY < m) dy = m - minY;
+  if (maxY + dy > rect.height - m) dy = rect.height - m - maxY;
+  placed.forEach(function(p) {
+    p.el.style.left = (p.left + dx) + 'px';
+    p.el.style.top  = (p.top + dy) + 'px';
+  });
+  var wordsIn = 30 + (n-1) * 400 + 600;
+  var HOLD_MS = 4000;
+  if (jmLabelDismissTimer) clearTimeout(jmLabelDismissTimer);
+  jmLabelDismissTimer = setTimeout(function() {
+    jmLabelDismissTimer = null;
+    clearMoodLabels();
+  }, wordsIn + HOLD_MS);
+}
+function showMoodLabelsForMood(mood) {
+  if (!mood) return;
+  var pt = squareToDisc(mood.x, mood.y);
+  var tags = getTagsInZone(pt[0], pt[1], 5);
+  if (!tags.length) tags = getNearestTags(mood.x, mood.y, 5);
+  showMoodLabels(tags, { x: pt[0], y: pt[1] });
+}
 function setStatus(t)    { document.getElementById('jmStatus').textContent = t; }
+function jmDoneSearching() { if (!jmFetching) setStatus(''); }
 function setMoodName(t, col) { var el = document.getElementById('jmMoodName'); el.textContent = t; el.style.color = col || '#fff'; el.style.opacity = t ? '1' : '0'; }
 function setTrackCount(n){ var el = document.getElementById('jmTrackCount'); el.style.display = n > 0 ? 'block' : 'none'; el.textContent = n > 0 ? n + ' tracks found' : ''; }
 
@@ -1914,7 +2048,7 @@ function fetchTracksByGenres(genres, lo, hi) {
   }
   if (!JM.token || !JM.userId) return Promise.resolve([]);
   var expanded = expandGenres(genres).slice(0, 12);
-  var params = new URLSearchParams({IncludeItemTypes:'Audio', Recursive:'true', SortBy:'Random', Limit:String(JM_POOL), Fields:'Genres,MediaSources'});
+  var params = new URLSearchParams({IncludeItemTypes:'Audio', Recursive:'true', SortBy:'Random', Limit:String(JM_POOL), Fields:'Genres,Tags,MediaSources'});
   if (expanded.length > 0) params.set('Genres', expanded.join('|'));
   return jmFetch(JM.server + '/Users/' + JM.userId + '/Items?' + params, {headers: JM.headers()})
     .then(function(r) { return r.json(); })
@@ -1949,7 +2083,7 @@ function fetchFallbackCore() {
   }
   if (!JM.token || !JM.userId) return Promise.resolve([]);
   return jmFetch(JM.server + '/Users/' + JM.userId + '/Items?' +
-    new URLSearchParams({IncludeItemTypes:'Audio', Recursive:'true', SortBy:'Random', Limit:String(JM_POOL), Fields:'Genres,MediaSources'}),
+    new URLSearchParams({IncludeItemTypes:'Audio', Recursive:'true', SortBy:'Random', Limit:String(JM_POOL), Fields:'Genres,Tags,MediaSources'}),
     {headers: JM.headers()})
     .then(function(r) { return r.json(); })
     .then(function(d) { return d.Items || []; })
@@ -2034,7 +2168,7 @@ function fetchTracksByAlbumTitle(word, genres, lo, hi) {
       if (!ids.length) return [];
       var p2 = new URLSearchParams({
         userId: JM.userId, IncludeItemTypes: 'Audio', Recursive: 'true',
-        SortBy: 'Random', Limit: String(JM_POOL), Fields: 'Genres,MediaSources',
+        SortBy: 'Random', Limit: String(JM_POOL), Fields: 'Genres,Tags,MediaSources',
         AlbumIds: ids.join(',')
       });
       return jmFetch(JM.server + '/Items?' + p2, {headers: JM.headers()})
@@ -2069,14 +2203,15 @@ function jmTieredPool(tiers) {
 }
 
 function jmMoodPool(moodTags, themeWord, searchGenres, gf, lo, hi) {
-  return Promise.all([
-    fetchTracksByTags(moodTags, gf, lo, hi),
-    fetchTracksByTitleWords(moodTags, gf, lo, hi),
-    fetchTracksByAlbumTitle(themeWord, gf, lo, hi),
-    fetchTracksByGenres(searchGenres, lo, hi)
-  ]).then(function(r) {
-    var out = jmTieredPool(r);
-    return out.length ? out : fetchFallback(gf);
+  return jmZonePool(function() {
+    return Promise.all([
+      fetchTracksByTags(moodTags, gf, lo, hi),
+      fetchTracksByTitleWords(moodTags, gf, lo, hi),
+      fetchTracksByAlbumTitle(themeWord, gf, lo, hi),
+      fetchTracksByGenres(searchGenres, lo, hi)
+    ]).then(function(r) {
+      return jmTieredPool(r).slice(0, JM_POOL);
+    });
   });
 }
 
@@ -2233,7 +2368,7 @@ function fetchTracksByTags(tags, genres, lo, hi) {
   });
   var params = new URLSearchParams({
     IncludeItemTypes:'Audio', Recursive:'true', SortBy:'Random',
-    Limit:String(JM_POOL), Fields:'Genres,MediaSources',
+    Limit:String(JM_POOL), Fields:'Genres,Tags,MediaSources',
     Tags: expanded.join('|')
   });
   if (genres && genres.length) params.set('Genres', expandGenres(genres).join('|'));
@@ -2288,7 +2423,7 @@ function fetchTracksByTitleWordsCore(tags) {
   var promises = tags.map(function(tag) {
     return jmFetch(JM.server + '/Users/' + JM.userId + '/Items?' + new URLSearchParams({
       SearchTerm: tag, IncludeItemTypes: 'Audio', Recursive: 'true',
-      Limit: String(JM_POOL), Fields: 'Genres,MediaSources'
+      Limit: String(JM_POOL), Fields: 'Genres,Tags,MediaSources'
     }), {headers: JM.headers()})
     .then(function(r) { return r.json(); })
     .then(function(d) { return d.Items || []; })
@@ -2436,14 +2571,17 @@ function isRemixTitle(name) {
 }
 
 function librarywideMoodSearch(tags, seedGenres, searchGenres, isElectronicZone, lo, hi) {
-  var chain = tags.length
-    ? fetchTracksByTags(tags, seedGenres, lo, hi)
-        .then(function(i) { return jmSupplement(i, function() { return fetchTracksByGenres(seedGenres || searchGenres, lo, hi); }, 25); })
-        .then(function(i) { return jmSupplement(i, function() { return fetchTracksByTitleWords(tags, seedGenres || searchGenres, lo, hi); }, 25); })
-    : fetchTracksByGenres(seedGenres || searchGenres, lo, hi);
-  chain = chain.then(function(items) { return items.length ? items : fetchFallback(seedGenres || searchGenres); });
-  if (isElectronicZone) return chain;
-  return chain.then(function(items) { return items.filter(function(t) { return !isRemixTitle(t.Name); }); });
+  return jmZonePool(function() {
+    var chain = tags.length
+      ? fetchTracksByTags(tags, seedGenres, lo, hi)
+          .then(function(i) { return jmSupplement(i, function() { return fetchTracksByGenres(seedGenres || searchGenres, lo, hi); }, JM_POOL); })
+          .then(function(i) { return jmSupplement(i, function() { return fetchTracksByTitleWords(tags, seedGenres || searchGenres, lo, hi); }, JM_POOL); })
+      : fetchTracksByGenres(seedGenres || searchGenres, lo, hi);
+    return chain.then(function(items) { return (items || []).slice(0, JM_POOL); });
+  }).then(function(items) {
+    if (isElectronicZone) return items;
+    return items.filter(function(t) { return !isRemixTitle(t.Name); });
+  });
 }
 
 function transitionToLibraryWideMoodSearch(pool) {
@@ -2451,8 +2589,10 @@ function transitionToLibraryWideMoodSearch(pool) {
   var genres = poolGenres(pool);
   jmScopePool = null; jmScopeName = null;
   document.getElementById('jmSearch').placeholder = 'Search song…';
-  if (!mood) return fetchFallback();
-  var nearest = getNearestTags(mood.x, mood.y, 4);
+  if (!mood) return jmZonePool(fetchFallback);
+  var moodPt = squareToDisc(mood.x, mood.y);
+  var nearest = getTagsInZone(moodPt[0], moodPt[1], 4);
+  if (!nearest.length) nearest = getNearestTags(mood.x, mood.y, 1);
   var tagMap = {}, genreMap = {};
   nearest.forEach(function(t) { tagMap[t.tag]=true; (t.mood.genres||[]).forEach(function(g){genreMap[g]=true;}); });
   var tags = Object.keys(tagMap);
@@ -2469,6 +2609,7 @@ function transitionToLibraryWideMoodSearch(pool) {
   jmMoodTags = tags;
   jmMoodGenres = moodGenres;
   jmMoodSel = mood;
+  placeDotForMood(mood, 'pool');
   jmRefetchFn = function() { return librarywideMoodSearch(tags, seedGenres, moodGenres, isElectronicZone, majorIdx, majorIdx); };
   jmPushNativeSpec(tags, seedGenres, moodGenres);
   return librarywideMoodSearch(tags, seedGenres, moodGenres, isElectronicZone, majorIdx, majorIdx);
@@ -2491,21 +2632,110 @@ function showAnchorDotAtIndex(idx) {
 function placeGenreDot(genres) {
   showGenreDotAtIndex(bestGenreZoneIndex(genres));
 }
-function placeDotForMood(mood) {
+function removeMoodDot() {
   var wrap = document.getElementById('jmWheelWrap');
-  var rect = wrap.getBoundingClientRect();
-  var old = wrap.querySelectorAll('.jm-dot');
+  var old = wrap.querySelectorAll('.jm-dot:not(.jm-dot-track)');
   for (var i = 0; i < old.length; i++) wrap.removeChild(old[i]);
+}
+function removeTrackMoodDot() {
+  var wrap = document.getElementById('jmWheelWrap');
+  var old = wrap.querySelectorAll('.jm-dot-track');
+  for (var i = 0; i < old.length; i++) wrap.removeChild(old[i]);
+}
+function drawTrackMoodDot(mood) {
+  var wrap = document.getElementById('jmWheelWrap');
+  removeTrackMoodDot();
+  if (!mood || !jmMoodAnchor || jmMoodMode === 'album') return;
+  var dp = squareToDisc(mood.x, mood.y);
+  var dot = document.createElement('div');
+  dot.className = 'jm-dot jm-dot-track';
+  dot.style.cssText = 'position:absolute;width:22px;height:22px;border-radius:50%;' +
+    'transform:translate(-50%,-50%);pointer-events:none;opacity:0.25;' +
+    'box-shadow:0 0 0 3px rgba(0,0,0,0.5),0 0 14px rgba(255,255,255,0.8);';
+  dot.style.background = mood.col;
+  dot.style.left = (dp[0] * 100) + '%';
+  dot.style.top  = (dp[1] * 100) + '%';
+  wrap.appendChild(dot);
+}
+function drawMoodDot(x, y, mood, opacity) {
+  var wrap = document.getElementById('jmWheelWrap');
+  removeMoodDot();
   var dot = document.createElement('div');
   dot.className = 'jm-dot';
   dot.style.cssText = 'position:absolute;width:22px;height:22px;border-radius:50%;' +
     'transform:translate(-50%,-50%);pointer-events:none;' +
     'box-shadow:0 0 0 3px rgba(0,0,0,0.5),0 0 14px rgba(255,255,255,0.8);';
-  dot.style.background = mood.col;
-  var dp = squareToDisc(mood.x, mood.y);
-  dot.style.left = (dp[0] * rect.width) + 'px';
-  dot.style.top  = (dp[1] * rect.height) + 'px';
+  dot.style.background = (mood && mood.col) || '#fff';
+  dot.style.left = (x * 100) + '%';
+  dot.style.top  = (y * 100) + '%';
+  dot.style.opacity = (opacity === undefined) ? 0.5 : opacity;
   wrap.appendChild(dot);
+}
+function ensureMoodAnchorDot() {
+  if (!jmMoodAnchor) return;
+  var wrap = document.getElementById('jmWheelWrap');
+  if (!wrap.querySelector('.jm-dot:not(.jm-dot-track)')) {
+    drawMoodDot(jmMoodAnchor.x, jmMoodAnchor.y, jmMoodAnchor.mood);
+  }
+}
+function setMoodAnchor(x, y, mood, mode, opacity) {
+  jmMoodAnchor = { x: x, y: y, mood: mood };
+  jmMoodZone = { x: x, y: y };
+  if (mode !== undefined) jmMoodMode = mode;
+  drawMoodDot(x, y, mood, opacity);
+}
+function clearMoodAnchor() {
+  jmMoodAnchor = null;
+  jmMoodMode = null;
+  jmMoodZone = null;
+  removeMoodDot();
+  removeTrackMoodDot();
+}
+function placeDotForMood(mood, mode) {
+  if (!mood) return null;
+  var dp = squareToDisc(mood.x, mood.y);
+  setMoodAnchor(dp[0], dp[1], mood, mode || jmMoodMode || 'tap');
+  return dp;
+}
+function makeMoodRefetchFromState() {
+  var tags = jmMoodTags || [];
+  var themeWord = jmMoodWord;
+  var gf = jmGenreFilter, lo = jmGenreZoneLo, hi = jmGenreZoneHi;
+  var searchGenres = gf !== null ? gf : (jmMoodGenres || []);
+  return function() {
+    return jmMoodPool(tags, themeWord, searchGenres, gf, lo, hi);
+  };
+}
+function applyAlbumTrackMood(item) {
+  removeTrackMoodDot();
+  var mood = deriveTrackMood(item);
+  if (!mood) {
+    // Android queue rehydration has no tags/genres; keep the existing anchor.
+    if (!jmMoodAnchor && jmMoodSel) mood = jmMoodSel;
+    else return;
+  }
+  var anchorPt = placeDotForMood(mood, 'album');
+  jmMoodSel = mood;
+  var nearest = getTagsInZone(anchorPt[0], anchorPt[1], 5);
+  if (!nearest.length) nearest = getNearestTags(mood.x, mood.y, 1);
+  var tagMap = {}, genreMap = {};
+  nearest.forEach(function(t) {
+    tagMap[t.tag] = true;
+    (t.mood.genres || []).forEach(function(g) { genreMap[g] = true; });
+  });
+  var moodTags = Object.keys(tagMap);
+  var moodGenres = Object.keys(genreMap);
+  var themeWord = (mood.name || '').toLowerCase().split('/')[0];
+  if (themeWord && moodTags.indexOf(themeWord) === -1) moodTags.push(themeWord);
+  jmMoodTags = moodTags;
+  jmMoodGenres = moodGenres;
+  jmMoodWord = themeWord;
+  var searchGenres = jmGenreFilter !== null ? jmGenreFilter : moodGenres;
+  var _gf = jmGenreFilter, _lo = jmGenreZoneLo, _hi = jmGenreZoneHi;
+  if (jmIsPremium()) jmRefetchFn = function() {
+    return jmMoodPool(moodTags, themeWord, searchGenres, _gf, _lo, _hi);
+  };
+  jmPushNativeSpec(moodTags, _gf, searchGenres);
 }
 
 function highlightGenreBarForGenres(genres) {
@@ -2532,11 +2762,14 @@ function highlightGenreBarForGenres(genres) {
   return {idx: bestIdx, genres: widened, lo: lo, hi: hi};
 }
 
-function deriveSearchOriginFromTrack(item, g) {
+function deriveSearchOriginFromTrack(item, g, mode) {
   var mood = deriveTagMood(item) || findMoodForGenres(g);
   var _tags = [], _genres = [];
+  jmMoodMode = mode || 'song';
   if (mood) {
-    var nearest = getNearestTags(mood.x, mood.y, 5);
+    var moodPt = squareToDisc(mood.x, mood.y);
+    var nearest = getTagsInZone(moodPt[0], moodPt[1], 5);
+    if (!nearest.length) nearest = getNearestTags(mood.x, mood.y, 1);
     var tagMap = {}, genreMap = {};
     nearest.forEach(function(t) {
       tagMap[t.tag] = true;
@@ -2545,6 +2778,8 @@ function deriveSearchOriginFromTrack(item, g) {
     _tags   = Object.keys(tagMap);
     _genres = Object.keys(genreMap);
     jmMoodSel = mood;
+    jmMoodWord = (mood.name || '').toLowerCase().split('/')[0];
+    placeDotForMood(mood, mode || 'song');
   }
   var zone = highlightGenreBarForGenres(g);
   var majorIdx = zone.idx;
@@ -2792,14 +3027,21 @@ function withResolvedGenres(item, cb) {
     input.value = '';
     jmScopeName = item.Name;
     document.getElementById('jmSearch').placeholder = '◆ ' + item.Name;
-    setStatus('Loading…');
+    setStatus('Searching…');
     fetchScopePool(item, kind).then(function(tracks) {
       if (!tracks.length) { setStatus('No tracks found.'); return; }
       jmScopePool = tracks;
       jmMoodTags = null; jmMoodGenres = null;
 
       var scopeMood = derivePoolMood(tracks);
-      if (scopeMood) { jmMoodSel = scopeMood; jmMoodGenres = scopeMood.genres; }
+      if (scopeMood) {
+        jmMoodSel = scopeMood;
+        jmMoodGenres = scopeMood.genres;
+        if (kind === 'album') jmMoodMode = 'album';
+        else placeDotForMood(scopeMood, 'artist');
+      }
+      if (kind === 'album') { jmMoodMode = 'album'; removeTrackMoodDot(); }
+      else if (!scopeMood) jmMoodMode = jmMoodAnchor ? 'artist' : null;
 
       var zone = highlightGenreBarForGenres(poolGenres(tracks));
       if (zone.idx !== -1) {
@@ -2814,17 +3056,22 @@ function withResolvedGenres(item, cb) {
       if (kind === 'album') {
         jmRefetchFn = function() { return transitionToLibraryWideMoodSearch(jmScopePool); };
         jmQueueAhead(tracks, {keepAll: true});
+        jmDoneSearching();
       } else {
-        var filtered = tracks.filter(inZone);
-        if (filtered.length < 5) filtered = tracks;
+        var zoneTracks = tracks.filter(trackInZone);
+        var filtered = zoneTracks.filter(inZone);
+        if (!filtered.length) filtered = zoneTracks;
+        if (!filtered.length) { setStatus('No tracks found.'); return; }
         jmRefetchFn = function() {
-          var pool = jmScopePool.filter(inZone);
+          var pool = jmScopePool.filter(trackInZone).filter(inZone);
+          if (!pool.length) pool = jmScopePool.filter(trackInZone);
           if (pool.length < 5) {
             return transitionToLibraryWideMoodSearch(jmScopePool);
           }
           return Promise.resolve(jmShuffle(pool.slice()).slice(0, 25));
         };
         jmQueueAhead(jmShuffle(filtered.slice()));
+        jmDoneSearching();
       }
     }).catch(function() { setStatus('Could not load tracks.'); });
   }
@@ -2851,7 +3098,7 @@ function withResolvedGenres(item, cb) {
       if (jmIsPremium()) {
         jmRefetchFn = _refetchFn;
         jmQueueAhead([picked]);
-        if (wasPlaying) setStatus('Queued next \u266a');
+        jmDoneSearching();
         return;
       }
       setStatus('Searching\u2026');
@@ -2860,11 +3107,11 @@ function withResolvedGenres(item, cb) {
         var seen = {}; seen[picked.Id] = true;
         var all = [picked].concat(more.filter(function(t) { return !seen[t.Id]; })).slice(0, 10);
         jmQueueAhead(all);
-        if (wasPlaying) setStatus('Queued next \u266a');
+        jmDoneSearching();
       }).catch(function() {
         if (gen !== jmGeneration) return;
         jmQueueAhead([picked]);
-        if (wasPlaying) setStatus('Queued next \u266a');
+        jmDoneSearching();
       });
     });
   }
@@ -2877,20 +3124,12 @@ function withResolvedGenres(item, cb) {
   try { savedGenre = JSON.parse(localStorage.getItem('jmLastGenre')); } catch(e) {}
   if (!savedMood || typeof savedMood.v !== 'number') return;
 
-  var wrap = document.getElementById('jmWheelWrap');
-  var nearTags = getNearestTags(savedMood.v, savedMood.a, 5);
+  var savedX = (typeof savedMood.x === 'number') ? savedMood.x : savedMood.v;
+  var savedY = (typeof savedMood.y === 'number') ? savedMood.y : (1 - savedMood.a);
+  var nearTags = getTagsInZone(savedX, savedY, 5);
+  if (!nearTags.length) nearTags = getNearestTags(savedMood.v, savedMood.a, 5);
   var nearest1 = nearTags[0];
-
-  var dot = document.createElement('div');
-  dot.className = 'jm-dot';
-  dot.style.cssText = 'position:absolute;width:22px;height:22px;border-radius:50%;' +
-    'transform:translate(-50%,-50%);pointer-events:none;' +
-    'box-shadow:0 0 0 3px rgba(0,0,0,0.5),0 0 14px rgba(255,255,255,0.8);opacity:0.5;';
-  dot.style.background = nearest1.mood.col;
-  var savedPt = squareToDisc(savedMood.v, savedMood.a);
-  dot.style.left = (savedPt[0] * 100) + '%';
-  dot.style.top  = (savedPt[1] * 100) + '%';
-  wrap.appendChild(dot);
+  setMoodAnchor(savedX, savedY, nearest1.mood, savedMood.mode || 'tap', 0.5);
 
   var tagMap = {}, genreMap = {};
   nearTags.forEach(function(t) {
@@ -2940,6 +3179,7 @@ function withResolvedGenres(item, cb) {
   resumeBtn.style.display = 'inline-block';
   resumeBtn.addEventListener('click', function() {
     resumeBtn.style.display = 'none';
+    ensureMoodAnchorDot();
     var moodTags = jmMoodTags, moodGenres = jmMoodGenres;
     var searchGenres = jmGenreFilter !== null ? jmGenreFilter : moodGenres;
     var _gf = jmGenreFilter, _lo = jmGenreZoneLo, _hi = jmGenreZoneHi;
