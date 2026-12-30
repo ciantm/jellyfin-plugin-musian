@@ -30,5 +30,12 @@ public class PageController : ControllerBase
     [Produces("text/html")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public ContentResult GetApp()
-        => Content(GetResource("app.html"), "text/html");
+    {
+        // No validators are emitted for this resource, so browsers fall back to
+        // heuristic caching and keep showing the previous build after an upgrade.
+        Response.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0";
+        Response.Headers["Pragma"] = "no-cache";
+        Response.Headers["Expires"] = "0";
+        return Content(GetResource("app.html"), "text/html");
+    }
 }
