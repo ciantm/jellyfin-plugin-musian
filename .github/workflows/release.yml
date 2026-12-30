@@ -135,7 +135,7 @@ jobs:
             --tag       "${{ needs.build.outputs.tag }}" \
             --checksum  "${{ needs.build.outputs.checksum }}" \
             --timestamp "${{ steps.meta.outputs.timestamp }}" \
-            --changelog "Your music, without the scrolling. Also on Android, with background playback, lock-screen controls and Android Auto: [Get Musian on Google Play](https://play.google.com/store/apps/details?id=com.musian.app)"
+            --changelog "Musian for Android has background playback, lock-screen controls and Android Auto: [Get Musian on Google Play](https://play.google.com/store/apps/details?id=com.musian.app)"
 
       - name: Commit & push manifest
         run: |

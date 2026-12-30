@@ -36,7 +36,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     /// <inheritdoc />
     public override string Description =>
-        "Your music, without the scrolling. A mood music player for your Jellyfin server.";
+        "Musian is a Jellyfin plugin that adds a mood music player to your server.";
 
     /// <inheritdoc />
     public IEnumerable<PluginPageInfo> GetPages()
